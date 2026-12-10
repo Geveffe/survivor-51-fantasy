@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-03 20:19 UTC",
+  "updated": "2026-12-10 20:19 UTC",
   "source": "https://www.globaltv.com/survivor-51-fantasy-tribe/",
   "episodes": {
     "2": {
@@ -158,6 +158,14 @@
       "Jelly": 18,
       "Mike": 3,
       "Sharonda": 53
+    },
+    "12": {
+      "An": 10,
+      "Devin": 8,
+      "Eric": 8,
+      "Jelly": 18,
+      "Mike": 28,
+      "Sharonda": 13
     }
   },
   "departures": {
@@ -234,6 +242,12 @@
     "11": [
       {
         "name": "Cristian",
+        "how": "voted out"
+      }
+    ],
+    "12": [
+      {
+        "name": "An",
         "how": "voted out"
       }
     ]
