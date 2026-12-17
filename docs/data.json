@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-17 21:46 UTC",
+  "updated": "2026-12-17 22:16 UTC",
   "source": "https://www.globaltv.com/survivor-51-fantasy-tribe/",
   "episodes": {
     "2": {
@@ -261,13 +261,18 @@
     "13": [
       {
         "name": "Jelly",
-        "how": "voted out"
+        "how": "lost fire-making"
       },
       {
         "name": "Mike",
         "how": "voted out"
       }
     ]
+  },
+  "finish": {
+    "Devin": 2,
+    "Eric": 2,
+    "Sharonda": 1
   },
   "merge": {
     "Adam": "Lewis",

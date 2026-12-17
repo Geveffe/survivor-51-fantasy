@@ -81,12 +81,18 @@ def merge_picks(status):
     return {p["name"]: p["pick"] for p in status["players"] if p.get("pick")}
 
 
-def ocr_departures(url, scores):
+PLACES = {"first": 1, "second": 2, "third": 3}
+
+
+def ocr_episode(url, scores):
     """Read each castaway's points breakdown from the episode image.
 
-    Anyone without a "Survived the Week" line left that episode. A castaway who scored 0
-    has no breakdown at all, so they left too. Returns None when OCR isn't available or
-    the image doesn't look like one row per castaway.
+    Returns (left, finish): who left that episode, and {castaway: final place} for any
+    "Came in First/Second/Third Place" lines (the finale). Anyone without a "Survived the
+    Week" line left that episode. A castaway who scored 0 has no breakdown at all, so they
+    left too. In an episode where someone won fire-making, a castaway who left without being
+    voted out lost the fire-making challenge. Returns None when OCR isn't available or the
+    image doesn't look like one row per castaway.
     """
     names = list(scores)
     if not url or not shutil.which("tesseract"):
@@ -100,43 +106,83 @@ def ocr_departures(url, scores):
         im = Image.open(io.BytesIO(r.read())).convert("L")
     w, h = im.size
     row = h / len(names)
-    left = []
+    texts = {}
     for i, name in enumerate(names):
         # The breakdown text sits in the right-hand ~40% of each castaway's row.
         crop = im.crop((int(w * 0.58), int(i * row), w, int((i + 1) * row)))
         crop = ImageOps.invert(crop).resize((crop.width * 2, crop.height * 2))
         buf = io.BytesIO()
         crop.save(buf, "PNG")
-        text = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "6"], input=buf.getvalue(),
-                              capture_output=True).stdout.decode().lower()
+        texts[name] = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "6"], input=buf.getvalue(),
+                                     capture_output=True).stdout.decode().lower()
+    fire = any("fire" in t and "won" in t for t in texts.values())
+    left, finish = [], {}
+    for name, text in texts.items():
         if "breakdown" not in text:
             if scores[name] == 0:  # nothing earned, not even survival points
                 left.append({"name": name, "how": "voted out"})
                 continue
             return None
-        if "survived" not in text:
-            left.append({"name": name, "how": "quit" if "forfeit" in text else "voted out"})
-    return left
+        m = re.search(r"(first|second|third)\s+place", text)
+        if m:
+            finish[name] = PLACES[m.group(1)]
+        elif "survived" not in text:
+            how = "quit" if "forfeit" in text else "voted out"
+            if fire and how == "voted out" and "voted out" not in text:
+                how = "lost fire-making"
+            left.append({"name": name, "how": how})
+    return left, finish
 
 
-def find_departures(episodes, images, previous):
-    """Who left in each episode: OCR when possible, else what we found before,
-    else castaways who drop off the next episode's list."""
+def find_departures(episodes, images, previous, previous_finish):
+    """Who left in each episode, and the final placings once the finale is in.
+
+    Departures: OCR when possible, else what we found before, else castaways who drop
+    off the next episode's list. Placings: OCR, else what we found before."""
     eps = sorted(episodes)
-    out = {}
+    out, finish = {}, {}
     for i, ep in enumerate(eps):
         try:
-            found = ocr_departures(images.get(ep), episodes[ep])
+            found = ocr_episode(images.get(ep), episodes[ep])
         except Exception as exc:  # network or OCR trouble shouldn't break the site
             print(f"OCR failed for episode {ep}: {exc}")
             found = None
+        if found is not None:
+            found, placed = found
+            finish.update(placed)
         if found is None and str(ep) in previous:
             found = previous[str(ep)]
         if found is None and i + 1 < len(eps):
             found = [{"name": c, "how": "voted out"} for c in episodes[ep] if c not in episodes[eps[i + 1]]]
         if found is not None:
             out[ep] = found
+    return out, finish or dict(previous_finish)
+
+
+def placements(d, departures, finish):
+    """{castaway: (place, tied)} for everyone who has left, plus the finalists.
+
+    Castaways who leave in the same episode share a place, except that losing fire-making
+    beats being voted out that night."""
+    remaining = len(d["castaways"])
+    out = {}
+    for ep in sorted(departures):
+        left = departures[ep]
+        fire = [x["name"] for x in left if x["how"] == "lost fire-making"]
+        rest = [x["name"] for x in left if x["how"] != "lost fire-making"]
+        place = remaining - len(left) + 1
+        for group in (fire, rest):
+            for name in group:
+                out[name] = (place, len(group) > 1)
+            place += len(group)
+        remaining -= len(left)
+    for name, place in finish.items():
+        out[name] = (place, list(finish.values()).count(place) > 1)
     return out
+
+
+def place_label(place, tied):
+    return ("Joint " if tied else "") + ordinal(place)
 
 
 def departure_text(left):
@@ -232,7 +278,7 @@ def ordinal(n):
     return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
 
 
-def weekly_report(d, departures):
+def weekly_report(d, departures, final=False):
     """Weekly summary: 1st, 2nd, 3rd, 15th and last place by overall points."""
     st = d["standings"]
 
@@ -252,11 +298,58 @@ def weekly_report(d, departures):
     return f'''<section class="report" aria-labelledby="report-title">
   <div class="report-head">
     <div>
-      <p class="eyebrow">Weekly report</p>
+      <p class="eyebrow">{"Final league standings" if final else "Weekly report"}</p>
       <h2 id="report-title">Episode {last}{f' <span>{e(gone)}</span>' if gone else ''}</h2>
     </div>
   </div>
   <ol class="report-list">{items}</ol>
+</section>'''
+
+
+def finale(d, departures, finish):
+    """Season results once the finale is in: the Sole Survivor, runners-up, the rest of the
+    final episode's castaways in finishing order, and who in the league picked the winner."""
+    if 1 not in finish.values():
+        return ""
+    last = d["eps"][-1]
+    places = placements(d, departures, finish)
+    shown = list(finish) + [x["name"] for x in departures.get(last, [])]
+    shown.sort(key=lambda c: (places[c][0], c))
+    winner = next(c for c, pl in finish.items() if pl == 1)
+    runners = [c for c, pl in finish.items() if pl == 2]
+
+    def title(c):
+        pl, tied = places[c]
+        if c in finish:
+            return "Sole Survivor" if pl == 1 else "Runner-up" if pl == 2 and len(runners) > 1 else place_label(pl, tied)
+        how = next(x["how"] for x in departures[last] if x["name"] == c)
+        return f"{place_label(pl, tied)} · {how}"
+
+    cards = "".join(
+        f'<li class="{"win" if c == winner else ""}"><span class="place">{e(title(c))}</span>'
+        f'<span class="who">{tribe_dot(d, c)}{e(c)}</span>'
+        f'<span class="pts">{d["cast_total"].get(c, 0)}<small> pts this season</small></span></li>'
+        for c in shown
+    )
+    pickers = [p["name"] for p in d["players"] if winner in d["tribe"][p["name"]]]
+    mvps = [p["name"] for p in d["players"] if p["mvp"] == winner]
+    champ = [s for s in d["standings"] if s["rank"] == 1]
+    notes = [f'League champion: <b>{e(" & ".join(s["name"] for s in champ))}</b> with {champ[0]["total"]} pts']
+    if pickers:
+        notes.append(f'{len(pickers)} of {len(d["players"])} players had {e(winner)}: {e(", ".join(pickers))}')
+    else:
+        notes.append(f"Nobody in the league picked {e(winner)}")
+    if mvps:
+        notes.append(f'{e(winner)} was the MVP of {e(", ".join(mvps))}')
+    return f'''<section class="report finale" aria-labelledby="finale-title">
+  <div class="report-head">
+    <div>
+      <p class="eyebrow">Season finale · Episode {last}</p>
+      <h2 id="finale-title">{e(winner)} is the Sole Survivor</h2>
+    </div>
+  </div>
+  <ol class="report-list">{cards}</ol>
+  <ul class="finale-notes">{"".join(f"<li>{n}</li>" for n in notes)}</ul>
 </section>'''
 
 
@@ -355,8 +448,9 @@ def tribe_grid(d, ep, label):
     )
 
 
-def castaway_table(d, departures):
+def castaway_table(d, departures, finish):
     eps = d["eps"]
+    places = placements(d, departures, finish)
     out_in = {x["name"]: (ep, x["how"]) for ep, left in departures.items() for x in left}
     head = "".join(f'<th class="num" data-sort="num" scope="col">Ep {n}</th>' for n in eps)
     rows = sorted(d["castaways"], key=lambda c: (-c["total"], c["name"]))
@@ -369,9 +463,16 @@ def castaway_table(d, departures):
         )
         bar = f'<span class="bar"><i style="width:{100 * c["picked_by"] / most:.0f}%"></i></span>'
         tag = ""
-        if c["name"] in out_in:
+        if finish.get(c["name"]) == 1:
+            tag = ' <span class="out-tag win" title="Won the season">Sole Survivor</span>'
+        elif c["name"] in finish:
+            pl, tied = places[c["name"]]
+            tag = f' <span class="out-tag final" title="Finished {place_label(pl, tied).lower()}">Finalist · {ordinal(pl)}</span>'
+        elif c["name"] in out_in:
             ep, how = out_in[c["name"]]
-            tag = f' <span class="out-tag" title="{e(how.capitalize())} in episode {ep}">Out · Ep {ep}</span>'
+            pl, tied = places[c["name"]]
+            tag = (f' <span class="out-tag" title="{e(how.capitalize())} in episode {ep}; finished {place_label(pl, tied).lower()}">'
+                   f'Out · Ep {ep}</span>')
         body.append(
             f'<tr><th class="cn" scope="row">{tribe_dot(d, c["name"])}{e(c["name"])}{tag}</th>{cells}'
             f'<td class="num tot">{c["total"]}</td><td class="num pick">{bar}<span class="n">{c["picked_by"]}</span></td></tr>'
@@ -384,7 +485,7 @@ def castaway_table(d, departures):
     )
 
 
-def render(d, departures, updated):
+def render(d, departures, finish, updated):
     eps = d["eps"]
     last = eps[-1]
     views = [("overall", "Season", None)] + [(f"ep{n}", f"Ep {n}", n) for n in eps]
@@ -402,13 +503,14 @@ def render(d, departures, updated):
     hot = max(d["castaways"], key=lambda c: c["total"])
     best_ep = max(d["standings"], key=lambda s: s["last"])
     climber = max(d["standings"], key=lambda s: s["move"])
+    winner = next((c for c, pl in finish.items() if pl == 1), None)
     fill = {
         "PODIUM": podium(d),
         "LEADERBOARD": leaderboard(d),
         "VIEW_BUTTONS": buttons,
         "GRIDS": grids,
-        "CASTAWAYS": castaway_table(d, departures),
-        "REPORT": weekly_report(d, departures),
+        "CASTAWAYS": castaway_table(d, departures, finish),
+        "REPORT": finale(d, departures, finish) + weekly_report(d, departures, final=winner is not None),
         "LEGEND_TRIBES": legend_tribes,
         "LEGEND_MERGE": (f'<span><i class="sw" style="background:var(--cell-merge)"></i>Merge pick (scores from Ep {MERGE_EP})</span>'
                          if d["merge"] else ""),
@@ -416,8 +518,9 @@ def render(d, departures, updated):
         "LAST_EP": str(last),
         "CLIMBER": e(climber["name"]) if climber["move"] > 0 else "No movement",
         "CLIMB": f"▲{climber['move']}" if climber["move"] > 0 else "",
-        "REMAINING": str(len(d["castaways"]) - sum(len(v) for v in departures.values())),
-        "N_CAST": str(len(d["castaways"])),
+        "LEFT_LABEL": "Sole Survivor" if winner else "Castaways left",
+        "REMAINING": e(winner) if winner else str(len(d["castaways"]) - sum(len(v) for v in departures.values())),
+        "N_CAST": "" if winner else f"of {len(d['castaways'])}",
         "HOT": e(hot["name"]),
         "HOT_PTS": str(hot["total"]),
         "BEST_EP": e(best_ep["name"]),
@@ -454,16 +557,18 @@ def main():
     merge = merge_picks(merge_status) if merge_status else previous.get("merge")
     merge_status = merge_status or previous.get("merge_status")
     d = build(p.episodes, picks, merge)
-    departures = find_departures(p.episodes, p.images, previous.get("departures", {}))
+    departures, finish = find_departures(p.episodes, p.images, previous.get("departures", {}),
+                                         previous.get("finish", {}))
     now = datetime.now(timezone.utc)
     updated = now.astimezone(ZoneInfo("America/Toronto")).strftime("%b %-d, %Y · %-I:%M %p %Z")
     OUT.mkdir(parents=True, exist_ok=True)
     shutil.copytree(here / "static", OUT, dirs_exist_ok=True)
-    (OUT / "index.html").write_text(render(d, departures, updated))
+    (OUT / "index.html").write_text(render(d, departures, finish, updated))
     (OUT / "data.json").write_text(json.dumps(
         {"updated": now.strftime("%Y-%m-%d %H:%M UTC"), "source": URL,
          "episodes": {str(k): p.episodes[k] for k in d["eps"]},
          "departures": {str(k): v for k, v in departures.items()},
+         **({"finish": finish} if finish else {}),
          **({"merge": merge} if merge is not None else {}),
          **({"merge_status": merge_status} if merge_status else {})}, indent=2))
     print(f"Episodes {d['eps']}; {len(d['castaways'])} castaways, {len(d['players'])} players -> {OUT}/index.html")
