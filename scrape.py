@@ -23,6 +23,7 @@ OUT = Path(sys.argv[1] if len(sys.argv) > 1 else "_site")
 MERGE_API = ("https://script.google.com/macros/s/"
              "AKfycbyju2wPyiYeZuOM8PQTp2a5OfX-86JjJaFabusueIxB7riDcpCpSpAyU04LcFAianRf/exec")
 MERGE_EP = 8  # a merge pick earns points from this episode on
+MVP_WIN_BONUS = 30  # extra points for a player whose MVP wins the season, added to the finale
 
 
 class ResultsParser(HTMLParser):
@@ -199,14 +200,20 @@ def rank(values):
     return {k: ordered.index(v) + 1 for k, v in values.items()}
 
 
+def mvp_bonus(d, p, c, ep):
+    """MVP_WIN_BONUS if c is p's MVP and won the season in episode ep, else 0."""
+    return MVP_WIN_BONUS if c == p["mvp"] == d["winner"] and ep == d["eps"][-1] else 0
+
+
 def earned(d, p, c, ep):
-    """Points castaway c earned player p in episode ep: a merge pick scores nothing before MERGE_EP."""
+    """Points castaway c earned player p in episode ep: a merge pick scores nothing before MERGE_EP,
+    and an MVP who wins the season adds MVP_WIN_BONUS in the finale."""
     if c in p["picks"] or (d["merge"].get(p["name"]) == c and ep >= MERGE_EP):
-        return d["episodes"][ep].get(c) or 0
+        return (d["episodes"][ep].get(c) or 0) + mvp_bonus(d, p, c, ep)
     return 0
 
 
-def build(episodes, picks, merge=None):
+def build(episodes, picks, merge=None, winner=None):
     eps = sorted(episodes)
     merge = merge or {}
     order = {c: i for i, c in enumerate(picks.get("castaway_order", []))}
@@ -228,7 +235,7 @@ def build(episodes, picks, merge=None):
             "picked_by": sum(c in t for t in tribe.values()),
         })
     cast_total = {c["name"]: c["total"] for c in castaways}
-    d = {"episodes": episodes, "merge": merge}
+    d = {"episodes": episodes, "merge": merge, "winner": winner, "eps": eps}
 
     def tribe_score(p, upto):
         return sum(earned(d, p, c, e) for e in eps[:upto] for c in tribe[p["name"]])
@@ -340,7 +347,7 @@ def finale(d, departures, finish):
     else:
         notes.append(f"Nobody in the league picked {e(winner)}")
     if mvps:
-        notes.append(f'{e(winner)} was the MVP of {e(", ".join(mvps))}')
+        notes.append(f'{e(winner)} was the MVP of {e(", ".join(mvps))}: +{MVP_WIN_BONUS} pts each')
     return f'''<section class="report finale" aria-labelledby="finale-title">
   <div class="report-head">
     <div>
@@ -434,6 +441,8 @@ def tribe_grid(d, ep, label):
             title = f'{p["name"]} · {c["name"]}' + (" (MVP)" if c["name"] == p["mvp"] else "")
             title += f" (merge pick, scores from Ep {MERGE_EP})" if is_merge else ""
             title += " · out" if v is None else f" · {v} pts"
+            if v is not None and any(mvp_bonus(d, p, c["name"], x) for x in eps):
+                title += f" (incl. +{MVP_WIN_BONUS} MVP won the season)"
             cells.append(f'<td class="{cls}" title="{e(title)}">{"" if v is None else v}</td>')
         out = ' class="out"' if ep is not None and listed.get(c["name"]) is None else ""
         body.append(f'<tr{out}><th class="cn" scope="row">{tribe_dot(d, c["name"])}{e(c["name"])}</th>{"".join(cells)}</tr>')
@@ -556,9 +565,9 @@ def main():
     merge_status = fetch_merge_status()
     merge = merge_picks(merge_status) if merge_status else previous.get("merge")
     merge_status = merge_status or previous.get("merge_status")
-    d = build(p.episodes, picks, merge)
     departures, finish = find_departures(p.episodes, p.images, previous.get("departures", {}),
                                          previous.get("finish", {}))
+    d = build(p.episodes, picks, merge, next((c for c, pl in finish.items() if pl == 1), None))
     now = datetime.now(timezone.utc)
     updated = now.astimezone(ZoneInfo("America/Toronto")).strftime("%b %-d, %Y · %-I:%M %p %Z")
     OUT.mkdir(parents=True, exist_ok=True)
